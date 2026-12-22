@@ -199,12 +199,20 @@ unsafe fn write_free_size(entry: NonNull<u8>, size: usize) {
 }
 
 unsafe fn read_free_next(entry: NonNull<u8>) -> Option<NonNull<u8>> {
-    unsafe { *(entry.as_ptr().add(size_of::<usize>()).cast::<Option<NonNull<u8>>>()) }
+    unsafe {
+        *(entry
+            .as_ptr()
+            .add(size_of::<usize>())
+            .cast::<Option<NonNull<u8>>>())
+    }
 }
 
 unsafe fn write_free_next(entry: NonNull<u8>, next: Option<NonNull<u8>>) {
     unsafe {
-        *(entry.as_ptr().add(size_of::<usize>()).cast::<Option<NonNull<u8>>>()) = next;
+        *(entry
+            .as_ptr()
+            .add(size_of::<usize>())
+            .cast::<Option<NonNull<u8>>>()) = next;
     }
 }
 
@@ -277,9 +285,7 @@ mod tests {
             // Simulate N sequential MIN_ALLOC_SIZE bumps in one shot.
             let count = remaining / MIN_ALLOC_SIZE;
             arena.bump.set(arena.capacity);
-            arena
-                .live_count
-                .set(arena.live_count.get() + count);
+            arena.live_count.set(arena.live_count.get() + count);
         }
     }
 

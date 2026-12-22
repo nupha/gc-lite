@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
 
-use std::{cell::Cell, ptr::NonNull};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+};
 
 use crate::{
     gctype::GcTypeRegistry,
@@ -40,6 +43,13 @@ pub struct GcHeap {
     /// during `finalize_partition` — preventing use-after-free when a Drop
     /// callback upgrades a weak ref to a node whose payload was already dropped.
     pub(super) weak_slots: Vec<(u8, Cell<Option<NonNull<GcHead>>>)>,
+    /// Last version used at each slot index. Outlives trimmed slots so a
+    /// reused index never restarts at version 1 (which would let a stale
+    /// `GcWeak` alias the new occupant).
+    pub(super) weak_versions: Vec<u8>,
+    /// Indices of slots whose node was cleared and may be handed out again.
+    /// Kept as a stack so `downgrade` is O(1) instead of scanning `weak_slots`.
+    pub(super) weak_free: RefCell<Vec<u32>>,
     /// gc scope stack list
     pub(crate) scope_stacks: Vec<ScopeStack>, // DON'T use SmallVec here
 
@@ -148,6 +158,8 @@ impl GcHeap {
             gc_threshold: 0,
             total_memory_used: 0,
             weak_slots: Vec::with_capacity(8),
+            weak_versions: Vec::new(),
+            weak_free: RefCell::new(Vec::new()),
             opaque: std::ptr::null_mut(),
             node_dtypes: registry,
             scope_stacks: vec![ScopeStack::new(None)],

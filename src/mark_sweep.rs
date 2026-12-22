@@ -870,6 +870,9 @@ impl GcHeap {
                 .is_empty()
         );
 
+        // Reclaim weak-slot storage above the remaining high-water mark.
+        self.trim_weak_slots();
+
         freed_bytes
     }
 

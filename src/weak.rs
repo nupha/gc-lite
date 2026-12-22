@@ -119,21 +119,36 @@ impl GcHeap {
                 panic!("too many weakrefs");
             }
 
-            // Get free slot
-            let i = self
-                .weak_slots
-                .iter()
-                .position(|(_, slot)| slot.get().is_none())
-                .unwrap_or_else(|| {
-                    let n = self.weak_slots.len();
-                    self.weak_slots.push((0, Cell::new(None)));
-                    n
-                });
+            // Get a free slot: the free list makes this O(1).
+            let i = match self.weak_free.get_mut().pop() {
+                Some(i) => i as usize,
+                None => {
+                    let mut i = self.weak_slots.len();
+                    // An index whose version reached the ceiling is retired
+                    // forever. Keep it as an empty placeholder so later
+                    // indices stay addressable, and move past it.
+                    while self.weak_versions.get(i).copied() == Some(u8::MAX) {
+                        self.weak_slots.push((u8::MAX, Cell::new(None)));
+                        i += 1;
+                    }
+                    if i == self.weak_slots.len() {
+                        self.weak_slots.push((0, Cell::new(None)));
+                    }
+                    if i >= self.weak_versions.len() {
+                        self.weak_versions.push(0);
+                    }
+                    i
+                }
+            };
 
             unsafe {
-                // Set slot `i` with node pointer and new version number
-                let curr_ver = self.weak_slots.get_unchecked(i).0;
-                let version = if curr_ver == u8::MAX { 1 } else { curr_ver + 1 };
+                // Continue this index's version history. `weak_versions`
+                // outlives trimmed slots: restarting at 1 after a trim would
+                // let a stale GcWeak alias the new occupant.
+                let curr_ver = self.weak_versions[i];
+                debug_assert!(curr_ver < u8::MAX, "retired weak slot was reused");
+                let version = curr_ver + 1;
+                self.weak_versions[i] = version;
 
                 let weak = GcWeak::new(i as _, version);
                 let slot = self.weak_slots.get_unchecked_mut(i);
@@ -185,14 +200,46 @@ impl GcHeap {
             return;
         }
         let idx = weak_id.index() as usize;
-        debug_assert!(
-            idx < self.weak_slots.len(),
-            "clear_weak_slot: weak slot index {idx} out of bounds (len {})",
-            self.weak_slots.len(),
-        );
-        let slot = &self.weak_slots[idx];
-        if slot.0 == weak_id.version() {
+        // A slot can already be trimmed away: its trailing empty entry was
+        // dropped while a dying node still carried the old id.
+        let Some(slot) = self.weak_slots.get(idx) else {
+            return;
+        };
+        // The version check keeps a reused slot's new occupant safe. The
+        // `is_some` check makes repeated clears of the same node idempotent:
+        // sweep_unlink, dispose and finalize may all see the same dying node,
+        // and the free list must receive each index exactly once.
+        if slot.0 == weak_id.version() && slot.1.get().is_some() {
             slot.1.set(None);
+            // Retire a slot at the version ceiling: reusing it would wrap the
+            // version and resurrect stale weak ids (ABA).
+            if slot.0 < u8::MAX {
+                self.weak_free.borrow_mut().push(idx as u32);
+            }
+        }
+    }
+
+    /// Drop trailing empty weak slots after a sweep.
+    ///
+    /// `weak_slots` only grows with the high-water mark of live weak refs;
+    /// without trimming, a one-off burst keeps the memory forever. Stale
+    /// `GcWeak` ids that point past the end upgrade to `None` through the
+    /// bounds check, and `weak_versions` keeps their generation so a later
+    /// slot at the same index cannot alias them.
+    pub(crate) fn trim_weak_slots(&mut self) {
+        let mut len = self.weak_slots.len();
+        while len > 0 {
+            let (version, node) = &self.weak_slots[len - 1];
+            // Retired placeholders stay: removing one would make the next
+            // growth recreate it (and reset nothing, but churn for nothing).
+            if node.get().is_some() || *version == u8::MAX {
+                break;
+            }
+            len -= 1;
+        }
+        if len != self.weak_slots.len() {
+            self.weak_slots.truncate(len);
+            self.weak_free.get_mut().retain(|&i| (i as usize) < len);
         }
     }
 
@@ -338,5 +385,117 @@ mod tests {
             std::mem::align_of::<GcWeak<TestData1>>(),
             std::mem::align_of::<u32>()
         );
+    }
+
+    #[cfg(feature = "gc_arena")]
+    fn new_partition(heap: &mut GcHeap) -> crate::GcPartitionId {
+        heap.create_partition(64 * 1024, 16 * 1024)
+    }
+
+    #[cfg(not(feature = "gc_arena"))]
+    fn new_partition(heap: &mut GcHeap) -> crate::GcPartitionId {
+        heap.create_partition()
+    }
+
+    fn alloc(heap: &mut GcHeap, pid: crate::GcPartitionId) -> GcRef<TestData1> {
+        unsafe { heap.alloc_raw(pid, TestData1).unwrap() }
+    }
+
+    /// A cleared slot goes on the free list and is handed out again in O(1);
+    /// repeated clears of the same id must not push it twice.
+    #[test]
+    fn cleared_weak_slots_are_reused_through_the_free_list() {
+        let mut heap = GcHeap::new(&GC_TYPE_REGISTRY);
+        let pid = new_partition(&mut heap);
+
+        let a = alloc(&mut heap, pid);
+        let b = alloc(&mut heap, pid);
+        let wa = heap.downgrade(&a);
+        let wb = heap.downgrade(&b);
+        assert_eq!((wa.index(), wb.index()), (0, 1));
+
+        heap.clear_weak_slot(wa.weak_id);
+        heap.clear_weak_slot(wa.weak_id);
+        assert_eq!(heap.weak_free.borrow().as_slice(), &[0]);
+
+        let c = alloc(&mut heap, pid);
+        let wc = heap.downgrade(&c);
+        assert_eq!(wc.index(), 0, "freed slot was not reused");
+        assert_ne!(wc.version(), wa.version(), "reuse must bump the version");
+        assert!(heap.weak_free.borrow().is_empty());
+    }
+
+    /// A stale weak must never alias a later occupant of its slot, even after
+    /// the 8-bit version space would have wrapped.
+    #[test]
+    fn a_stale_weak_never_aliases_a_reused_slot() {
+        let mut heap = GcHeap::new(&GC_TYPE_REGISTRY);
+        let pid = new_partition(&mut heap);
+
+        let target = alloc(&mut heap, pid);
+        let stale = heap.downgrade(&target);
+        assert_eq!(stale.index(), 0);
+        assert!(stale.upgrade(&heap).is_some());
+
+        heap.garbage_collect(pid);
+        assert!(stale.upgrade(&heap).is_none());
+
+        // More reuses than one full u8 version cycle.
+        for reuse in 0..300 {
+            let n = alloc(&mut heap, pid);
+            let _w = heap.downgrade(&n);
+            assert!(
+                stale.upgrade(&heap).is_none(),
+                "stale weak upgraded after {reuse} reuses (ABA)"
+            );
+            heap.garbage_collect(pid);
+        }
+        assert_eq!(
+            heap.weak_versions[0],
+            u8::MAX,
+            "the version ceiling must retire the slot, not wrap it"
+        );
+    }
+
+    /// Trailing empty slots shrink after a sweep; the version history stays.
+    #[test]
+    fn trailing_empty_weak_slots_are_trimmed_after_a_sweep() {
+        let mut heap = GcHeap::new(&GC_TYPE_REGISTRY);
+        let pid = new_partition(&mut heap);
+
+        let nodes: Vec<_> = (0..8).map(|_| alloc(&mut heap, pid)).collect();
+        for n in &nodes {
+            heap.downgrade(n);
+        }
+        assert_eq!(heap.weak_slots.len(), 8);
+
+        heap.garbage_collect(pid);
+        assert_eq!(heap.weak_slots.len(), 0, "trailing empty slots were kept");
+        assert!(heap.weak_free.borrow().is_empty());
+        assert_eq!(
+            heap.weak_versions.len(),
+            8,
+            "version history must survive a trim"
+        );
+    }
+
+    /// Trimming keeps the prefix owned by live nodes.
+    #[test]
+    fn trimming_keeps_slots_of_live_nodes() {
+        let mut heap = GcHeap::new(&GC_TYPE_REGISTRY);
+        let pid = new_partition(&mut heap);
+
+        let root = unsafe { heap.alloc_root_raw(pid, TestData1).unwrap() };
+        let kept = heap.downgrade(&root);
+        let garbage: Vec<_> = (0..4).map(|_| alloc(&mut heap, pid)).collect();
+        for n in &garbage {
+            heap.downgrade(n);
+        }
+        assert_eq!(heap.weak_slots.len(), 5);
+
+        heap.garbage_collect(pid);
+        assert_eq!(heap.weak_slots.len(), 1);
+        assert!(heap.weak_free.borrow().is_empty());
+        assert!(kept.upgrade(&heap).is_some());
     }
 }
