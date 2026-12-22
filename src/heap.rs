@@ -254,7 +254,6 @@ impl GcHeap {
                 par.memory_used, mem_before,
                 "attach_node must not change memory accounting"
             );
-            return;
         }
 
         #[cfg(not(feature = "gc_generations"))]
@@ -287,16 +286,14 @@ impl GcHeap {
         let Some(par) = self.partitions.get(pid.0 as usize) else {
             return false;
         };
-        if par.nodes.iter().any(|p| p == node) {
-            return true;
-        }
+        let in_nodes = par.nodes.iter().any(|p| p == node);
         #[cfg(feature = "gc_generations")]
         {
-            par.young.iter().any(|p| p == node)
+            in_nodes || par.young.iter().any(|p| p == node)
         }
         #[cfg(not(feature = "gc_generations"))]
         {
-            false
+            in_nodes
         }
     }
 
@@ -458,7 +455,7 @@ mod heap_tests {
         let mem_before = heap.memory_used();
         let par_mem_before = heap.partition(id).unwrap().memory_used();
 
-        let node = unsafe {
+        let _node = unsafe {
             heap.alloc_raw(
                 id,
                 Node {
@@ -509,7 +506,7 @@ mod heap_tests {
             }
             .unwrap();
         }
-        let root = unsafe {
+        let _root = unsafe {
             heap.alloc_root_raw(
                 id,
                 Node {

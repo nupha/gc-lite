@@ -150,6 +150,13 @@ impl GcPartition {
     }
 }
 
+#[cfg(not(feature = "gc_arena"))]
+impl Default for GcPartition {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GcHeap {
     /// Create a new partition with an arena and return its ID.
     ///

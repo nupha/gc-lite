@@ -42,6 +42,7 @@ struct Root {
     tag: Option<String>,
     pair: (u32, String),
     #[gc(skip)]
+    #[allow(dead_code)]
     raw: *mut u8,
 }
 
@@ -55,7 +56,12 @@ struct WithBag {
 
 /// Tuple struct: unnamed-field tracing plus a skipped non-GC handle.
 #[derive(Debug, GcTrace)]
-struct Pair(GcRef<Inner>, #[gc(skip)] usize);
+struct Pair(
+    GcRef<Inner>,
+    #[gc(skip)]
+    #[allow(dead_code)]
+    usize,
+);
 
 /// Enum: each variant's payload fields are traced.
 #[derive(Debug, GcTrace)]
@@ -85,6 +91,7 @@ struct Wrap<T> {
 #[derive(Debug, GcTrace)]
 struct SkipRoot {
     #[gc(skip)]
+    #[allow(dead_code)]
     hidden: Option<GcRef<Inner>>,
     keep: u32,
 }
@@ -357,7 +364,7 @@ fn repeated_gc_cycles_are_stable() {
     // Repeated cycles must not corrupt the live graph or leak the dead ones.
     for round in 0..3 {
         let dead = inner(&mut heap, pid, None, 100 + round);
-        drop(dead);
+        let _ = dead;
         collect(&mut heap, pid);
         assert_eq!(heap.nodes(pid).count(), 4, "round {round}");
     }

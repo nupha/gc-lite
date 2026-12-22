@@ -487,6 +487,12 @@ impl<T: GcNode> GcTrace for GcRef<T> {
 }
 
 impl<T: GcNode> GcRef<T> {
+    /// Build a handle from a raw node pointer.
+    ///
+    /// # Safety
+    ///
+    /// `head_ptr` must point to a live node whose payload is a `T` allocated
+    /// by a `GcHeap`, and the returned handle must not outlive that node.
     pub unsafe fn from_node_ptr(head_ptr: NonNull<GcHead>) -> Self {
         Self {
             head_ptr,

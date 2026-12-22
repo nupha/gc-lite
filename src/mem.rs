@@ -295,10 +295,9 @@ impl GcHeap {
         layout: core::alloc::Layout,
         gross_size: usize,
     ) -> usize {
-        let hd = unsafe { node.as_ref() };
-
         #[cfg(feature = "gc_arena")]
         {
+            let hd = unsafe { node.as_ref() };
             if hd.contains_flag(crate::node::GcNodeFlag::ARENA_ALLOC) {
                 #[cfg(debug_assertions)]
                 unsafe {

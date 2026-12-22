@@ -53,7 +53,7 @@ fn demonstrate_out_of_memory() -> GcResult<()> {
 
     // Allocate first large object (1KB + header)
     println!("2. Allocate first large object...");
-    let gc1: GcRef<LargeData> =
+    let _gc1: GcRef<LargeData> =
         match unsafe { context.alloc_raw(partition_id, LargeData { data: [0; 1024] }) } {
             Ok(gc_ref) => {
                 println!("  ✓ Successfully allocated first object (1KB)");
@@ -203,7 +203,9 @@ fn demonstrate_gc_threshold_errors() -> GcResult<()> {
 /// Large memory data structure
 #[derive(Debug)]
 struct LargeData {
-    data: [u8; 1024], // 1KB data
+    // Only the size matters: the example forces a 1KB allocation.
+    #[allow(dead_code)]
+    data: [u8; 1024],
 }
 
 impl GcTrace for LargeData {
@@ -223,6 +225,7 @@ impl GcTrace for TestData {
 
 /// Node structure for reference detection testing
 struct Node {
+    #[allow(dead_code)]
     value: i32,
     next: Option<GcRef<Node>>,
 }

@@ -179,7 +179,7 @@ fn main() -> GcResult<()> {
     // Upgrade weak reference
     match weak_ref.upgrade(&heap) {
         Some(strong_ref) => {
-            println!("  Weak reference upgrade successful: '{}'", &*strong_ref);
+            println!("  Weak reference upgrade successful: '{}'", *strong_ref);
         }
         None => {
             println!("  Weak reference upgrade failed");

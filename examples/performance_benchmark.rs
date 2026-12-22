@@ -158,7 +158,7 @@ fn benchmark_complex_graphs() {
         println!("  GC回收 {} 字节耗时: {:?}", freed, gc_duration);
         println!(
             "  Object graph complexity: average {} neighbors per node",
-            if size > 0 { (size * 5) / size } else { 0 }
+            (size * 5).checked_div(size).unwrap_or(0)
         );
     }
 }
@@ -196,11 +196,7 @@ fn benchmark_memory_efficiency() {
         );
         println!(
             "  Average overhead per object: {} bytes",
-            if small_objects_count > 0 {
-                used / small_objects_count
-            } else {
-                0
-            }
+            used.checked_div(small_objects_count).unwrap_or(0)
         );
     }
 

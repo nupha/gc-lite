@@ -627,6 +627,8 @@ mod tests {
     #[derive(Debug)]
     struct Node {
         next: Option<GcRef<Node>>,
+        // Filled at construction only; the scope tests never read it.
+        #[allow(dead_code)]
         value: i32,
     }
 

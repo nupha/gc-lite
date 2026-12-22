@@ -41,6 +41,10 @@ impl GcNodeLink {
         self.iter().count()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.link_head.is_none()
+    }
+
     pub fn filter_remove_with(
         &mut self,
         mut predicate: impl FnMut(&GcHead) -> bool,

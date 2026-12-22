@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn test_free_list_reuses_hole() {
         let arena = GcArena::new(256).unwrap();
-        let p1 = alloc_one(&arena).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
         let p2 = alloc_one(&arena).unwrap();
         let _p3 = alloc_one(&arena).unwrap();
 
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn test_free_list_two_adjacent_holes_merge() {
         let arena = GcArena::new(256).unwrap();
-        let p1 = alloc_one(&arena).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
         let p2 = alloc_one(&arena).unwrap();
         let p3 = alloc_one(&arena).unwrap();
         let _p4 = alloc_one(&arena).unwrap();
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn test_free_list_three_adjacent_holes_merge() {
         let arena = GcArena::new(256).unwrap();
-        let p1 = alloc_one(&arena).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
         let p2 = alloc_one(&arena).unwrap();
         let p3 = alloc_one(&arena).unwrap();
         let p4 = alloc_one(&arena).unwrap();
@@ -372,8 +372,8 @@ mod tests {
     #[test]
     fn test_frontier_rewind_last_node() {
         let arena = GcArena::new(256).unwrap();
-        let p1 = alloc_one(&arena).unwrap();
-        let p2 = alloc_one(&arena).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
+        let _p2 = alloc_one(&arena).unwrap();
         let p3 = alloc_one(&arena).unwrap();
 
         // Collect p3 (the last allocated node — right at bump frontier)
@@ -394,8 +394,8 @@ mod tests {
     #[test]
     fn test_frontier_rewind_chain() {
         let arena = GcArena::new(256).unwrap();
-        let p1 = alloc_one(&arena).unwrap();
-        let p2 = alloc_one(&arena).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
+        let _p2 = alloc_one(&arena).unwrap();
         let p3 = alloc_one(&arena).unwrap();
         let p4 = alloc_one(&arena).unwrap();
 
@@ -440,9 +440,9 @@ mod tests {
     fn test_mixed_frontier_and_holes() {
         let arena = GcArena::new(256).unwrap();
         let p1 = alloc_one(&arena).unwrap();
-        let p2 = alloc_one(&arena).unwrap();
+        let _p2 = alloc_one(&arena).unwrap();
         let p3 = alloc_one(&arena).unwrap();
-        let p4 = alloc_one(&arena).unwrap();
+        let _p4 = alloc_one(&arena).unwrap();
         let p5 = alloc_one(&arena).unwrap();
 
         // p1, p3, p5 are dead (interleaved with live p2, p4)

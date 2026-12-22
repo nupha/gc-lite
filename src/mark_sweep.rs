@@ -289,7 +289,7 @@ impl GcHeap {
     pub fn merge_young(&mut self) {
         for par in &mut self.partitions {
             let young = std::mem::take(&mut par.young).into_inner();
-            let Some(mut head) = young else {
+            let Some(head) = young else {
                 continue;
             };
 
@@ -1263,7 +1263,7 @@ mod sweep_test {
 mod generations_tests {
     use super::*;
     use crate::{
-        GcNode, GcRef,
+        GcRef,
         trace::{GcTrace, GcTraceCtx},
     };
 
@@ -1524,7 +1524,7 @@ mod generations_tests {
         finish_minor(&mut heap, 2); // o survives at age 1
 
         // o -> a -> o: the promotion closure must visit each node once.
-        let mut a = alloc(&mut heap, pid, Some(o));
+        let a = alloc(&mut heap, pid, Some(o));
         unsafe { o.as_mut() }.child = Some(a);
 
         let freed = finish_minor(&mut heap, 2);
@@ -1604,7 +1604,7 @@ mod generations_tests {
         finish_minor(&mut heap, 2); // o survives at age 1
         assert_eq!(unsafe { o.node_info().age() }, 1);
 
-        let mut y = alloc(&mut heap, pid, Some(old_child));
+        let y = alloc(&mut heap, pid, Some(old_child));
         unsafe { o.as_mut() }.child = Some(y);
         finish_minor(&mut heap, 2);
 

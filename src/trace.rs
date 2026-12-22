@@ -591,7 +591,7 @@ mod tests {
         let mut root = TestNode::new(0);
         root.add_child(child1);
         root.add_child(child2);
-        let root_ref = unsafe { heap.alloc_root_raw(partition_id, root) }.unwrap();
+        let _root_ref = unsafe { heap.alloc_root_raw(partition_id, root) }.unwrap();
         while !heap.mark(partition_id, 1) {}
 
         // Verify all nodes are marked
@@ -616,7 +616,7 @@ mod tests {
 
         let mut level0 = TestNode::new(0);
         level0.add_child(level1_ref);
-        let level0_ref = unsafe { heap.alloc_root_raw(partition_id, level0) }.unwrap();
+        let _level0_ref = unsafe { heap.alloc_root_raw(partition_id, level0) }.unwrap();
 
         // Mark reachable nodes
         while !heap.mark(partition_id, 4) {}
@@ -677,14 +677,10 @@ mod tests {
         unsafe {
             let mut nodes = nodes.clone();
             let n = nodes[1];
-            unsafe {
-                nodes[0].with_write_barrier(&mut heap, |node| node.add_child(n));
-            }
+            nodes[0].with_write_barrier(&mut heap, |node| node.add_child(n));
 
             let n = nodes[2];
-            unsafe {
-                nodes[0].with_write_barrier(&mut heap, |node| node.add_child(n));
-            }
+            nodes[0].with_write_barrier(&mut heap, |node| node.add_child(n));
 
             let n = nodes[3];
             nodes[1].with_write_barrier(&mut heap, |node| node.add_child(n));
@@ -693,9 +689,7 @@ mod tests {
             nodes[1].with_write_barrier(&mut heap, |node| node.add_child(n));
 
             let n = nodes[5];
-            unsafe {
-                nodes[2].with_write_barrier(&mut heap, |node| node.add_child(n));
-            }
+            nodes[2].with_write_barrier(&mut heap, |node| node.add_child(n));
 
             let n = nodes[6];
             nodes[2].with_write_barrier(&mut heap, |node| node.add_child(n));
