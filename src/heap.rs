@@ -229,6 +229,14 @@ impl GcHeap {
         self.gc_threshold
     }
 
+    /// Install an already limit-aware GC threshold without the generic
+    /// 80%-of-limit clamp. Hosts that compute a reserve/min-growth policy use
+    /// this so live + min_growth is not crushed into a GC storm.
+    pub fn set_gc_threshold_unclamped(&mut self, threshold: usize) -> usize {
+        self.gc_threshold = threshold;
+        self.gc_threshold
+    }
+
     /// Check if garbage collection is needed
     #[inline(always)]
     pub fn should_gc(&self) -> bool {
