@@ -1,5 +1,6 @@
 use {
     core::ptr::NonNull,
+    smallvec::SmallVec,
     std::{cell::UnsafeCell, marker::PhantomData, num::NonZeroU32},
 };
 
@@ -39,6 +40,12 @@ impl ScopeStack {
     }
 }
 
+/// Inline capacity of a scope's local-node cache. Most scopes hold only a
+/// handful of temporaries, so skipping the heap allocation is common; larger
+/// scopes spill into the retained heap buffer.
+const SCOPE_CACHE_INLINE: usize = 8;
+type ScopeCache = SmallVec<[NonNull<GcHead>; SCOPE_CACHE_INLINE]>;
+
 /// The GC scope state
 #[derive(Debug)]
 pub struct GcScopeState<'s> {
@@ -46,7 +53,7 @@ pub struct GcScopeState<'s> {
     partition_id: GcPartitionId,
     stack_id: GcScopeStackId,
     depth: NonZeroU32,
-    cache: UnsafeCell<Option<Vec<NonNull<GcHead>>>>,
+    cache: UnsafeCell<ScopeCache>,
     #[cfg(debug_assertions)]
     borrow_flag: Cell<bool>,
     _marker: PhantomData<&'s ()>,
@@ -77,7 +84,7 @@ impl<'s> GcScopeState<'s> {
             stack_id,
             partition_id,
             depth: NonZeroU32::new(depth).unwrap(),
-            cache: UnsafeCell::new(None),
+            cache: UnsafeCell::new(SmallVec::new()),
             #[cfg(debug_assertions)]
             borrow_flag: Cell::new(false),
             _marker: PhantomData,
@@ -111,7 +118,15 @@ impl<'s> GcScopeState<'s> {
 
     #[inline(always)]
     pub fn count(&self) -> usize {
-        unsafe { (*self.cache.get()).as_ref().map_or(0, |c| c.len()) }
+        unsafe { (*self.cache.get()).len() }
+    }
+
+    /// Read-only view of the LOCAL nodes cached by this scope (used to seed
+    /// roots during mark without scanning the whole heap).
+    #[cfg(not(feature = "gc_generations"))]
+    #[inline]
+    pub(crate) fn cached_nodes(&self) -> &[NonNull<GcHead>] {
+        unsafe { &*self.cache.get() }
     }
 
     /// get parent scope, and its level.
@@ -163,7 +178,6 @@ impl<'s> GcScopeState<'s> {
 
         unsafe {
             let cache = &mut *self.cache.get();
-            let cache = cache.get_or_insert_with(|| Vec::with_capacity(1));
             node.as_mut().cache_slot = SlotHint::of(cache.len());
             cache.push(node);
         }
@@ -209,10 +223,7 @@ impl<'s> GcScopeState<'s> {
         unsafe {
             node.as_ref().debug_assert_node_valid_simple();
         }
-        let cache_opt = unsafe { &mut *self.cache.get() };
-        let Some(cache) = cache_opt.as_mut() else {
-            return false;
-        };
+        let cache = unsafe { &mut *self.cache.get() };
         let Some(pos) = locate(cache, node) else {
             return false;
         };
@@ -225,11 +236,7 @@ impl<'s> GcScopeState<'s> {
     }
 
     pub fn contains(&self, node: NonNull<GcHead>) -> bool {
-        unsafe {
-            (*self.cache.get())
-                .as_ref()
-                .is_some_and(|c| c.contains(&node))
-        }
+        unsafe { (*self.cache.get()).contains(&node) }
     }
 
     /// Move a node from this scope's cache to the target scope's cache.
@@ -247,18 +254,15 @@ impl<'s> GcScopeState<'s> {
     ///
     /// [`remove_node`]: GcScopeState::remove_node
     pub fn promote_node_to(&self, node: NonNull<GcHead>, target: &GcScopeState<'_>) -> bool {
-        let cache_opt = unsafe { &mut *self.cache.get() };
+        let cache = unsafe { &mut *self.cache.get() };
 
-        if let Some(cache) = cache_opt.as_mut()
-            && let Some(pos) = locate(cache, node)
-        {
+        if let Some(pos) = locate(cache, node) {
             debug_assert!(
                 unsafe { node.as_ref().is_local() },
                 "promote_node_to: node is not LOCAL",
             );
             swap_remove_at(cache, pos);
             let target_cache = unsafe { &mut *target.cache.get() };
-            let target_cache = target_cache.get_or_insert_with(|| Vec::with_capacity(1));
             unsafe {
                 node.as_ptr().as_mut().unwrap().cache_slot = SlotHint::of(target_cache.len());
             }
@@ -282,15 +286,13 @@ impl<'s> GcScopeState<'s> {
 
     // clear and unprotect locals nodes in this scope, remote LOCAL flag of each
     pub fn clear(&self) {
-        let cache_opt = unsafe { &mut *self.cache.get() };
-        if let Some(lst) = cache_opt.take() {
-            for mut n in lst {
-                unsafe {
-                    n.as_mut().remove_flag(crate::node::GcNodeFlag::LOCAL);
-                    // The cache is gone: drop the hint so a later removal does
-                    // not trust an index into a cache that no longer exists.
-                    n.as_mut().cache_slot = SlotHint::NONE;
-                }
+        let cache = unsafe { &mut *self.cache.get() };
+        // Drain in place: the emptied SmallVec keeps both its inline slots and
+        // any spilled heap capacity for the next allocation in this scope.
+        for mut n in cache.drain(..) {
+            unsafe {
+                n.as_mut().remove_flag(crate::node::GcNodeFlag::LOCAL);
+                n.as_mut().cache_slot = SlotHint::NONE;
             }
         }
     }
@@ -325,7 +327,7 @@ pub(crate) fn take_scans() -> usize {
 
 /// `Vec::swap_remove`, keeping the slot hint of the node it moves into `pos`.
 #[inline]
-fn swap_remove_at(cache: &mut Vec<NonNull<GcHead>>, pos: usize) {
+fn swap_remove_at(cache: &mut ScopeCache, pos: usize) {
     cache.swap_remove(pos);
     if let Some(moved) = cache.get(pos).copied() {
         unsafe { moved.as_ptr().as_mut().unwrap().cache_slot = SlotHint::of(pos) };
@@ -536,7 +538,7 @@ impl GcHeap {
             stack_id,
             partition_id: stack.partition.unwrap(),
             depth: NonZeroU32::new(depth).unwrap(),
-            cache: UnsafeCell::new(None),
+            cache: UnsafeCell::new(SmallVec::new()),
             #[cfg(debug_assertions)]
             borrow_flag: Cell::new(false),
             _marker: PhantomData,

@@ -11,7 +11,7 @@ use crate::{
     node::{GcHead, GcNode, GcRef, GcTriColor},
     node_link::GcNodeLink,
     partition::GcPartitionId,
-    trace::GcTraceCtx,
+    trace::{GcDirectMark, GcTraceCtx},
 };
 
 impl GcHeap {
@@ -103,33 +103,97 @@ impl GcHeap {
             par.set_marking(true);
         }
 
-        // Seed roots from ALL partitions.
-        for i in 0..self.partitions.len() {
-            let has_pending_grays = !self.partitions[i].gray_list.is_empty();
-            let par = &mut self.partitions[i];
+        #[cfg(feature = "gc_generations")]
+        {
+            // Seed roots from ALL partitions.
+            for i in 0..self.partitions.len() {
+                let has_pending_grays = !self.partitions[i].gray_list.is_empty();
+                let par = &mut self.partitions[i];
 
-            for mut n in par.nodes.iter() {
-                let node = unsafe { n.as_mut() };
-                if node.is_root_or_local() {
-                    node.set_color(GcTriColor::Gray);
-                    if !has_pending_grays {
-                        par.gray_list.push(n);
-                    }
-                } else if !has_pending_grays {
-                    node.set_color(GcTriColor::White);
-                }
-            }
-
-            if has_pending_grays {
-                // Pending gray nodes already exist; only add root/LOCAL
-                // nodes that are not already in the gray list.
                 for mut n in par.nodes.iter() {
                     let node = unsafe { n.as_mut() };
                     if node.is_root_or_local() {
                         node.set_color(GcTriColor::Gray);
-                        if !node.is_gray_listed() {
+                        if !has_pending_grays {
                             node.set_gray_listed(true);
                             par.gray_list.push(n);
+                        }
+                    } else if !has_pending_grays {
+                        node.set_color(GcTriColor::White);
+                    }
+                }
+
+                if has_pending_grays {
+                    // Pending gray nodes already exist; only add root/LOCAL
+                    // nodes that are not already in the gray list.
+                    for mut n in par.nodes.iter() {
+                        let node = unsafe { n.as_mut() };
+                        if node.is_root_or_local() {
+                            node.set_color(GcTriColor::Gray);
+                            if !node.is_gray_listed() {
+                                node.set_gray_listed(true);
+                                par.gray_list.push(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(feature = "gc_generations"))]
+        {
+            // Non-generational sweep_unlink resets survivors to White and fresh
+            // nodes start White, so we only need to seed roots/LOCALs. Roots are
+            // tracked per partition (with a one-time scan for raw test-flag use),
+            // and every LOCAL node lives in some active scope cache.
+            let partitions = &mut self.partitions;
+            for par in partitions.iter_mut() {
+                if !par.roots_synced {
+                    par.roots.clear();
+                    let mut cur = par.nodes.head();
+                    while let Some(n) = cur {
+                        let hd = unsafe { n.as_ref() };
+                        cur = hd.next;
+                        if hd.is_root() {
+                            par.roots.push(n);
+                        }
+                    }
+                    // Old node-chain order is newest-first; keep that seeding
+                    // order with roots stored oldest-first as they are appended.
+                    par.roots.reverse();
+                    par.roots_synced = true;
+                }
+                for idx in (0..par.roots.len()).rev() {
+                    let mut n = par.roots[idx];
+                    let node = unsafe { n.as_mut() };
+                    node.set_color(GcTriColor::Gray);
+                    if !node.is_gray_listed() {
+                        node.set_gray_listed(true);
+                        par.gray_list.push(n);
+                    }
+                }
+            }
+
+            let partitions = &mut self.partitions;
+            let scope_stacks = &self.scope_stacks;
+            for stack in scope_stacks {
+                for state in &stack.list {
+                    for &n in state.cached_nodes() {
+                        let mut n = n;
+                        let hd = unsafe { n.as_ref() };
+                        if !hd.is_root_or_local() {
+                            continue;
+                        }
+                        let pid = hd.partition_id();
+                        if let Some(par) = partitions.get_mut(pid.0 as usize)
+                            && par.is_marking()
+                        {
+                            let node = unsafe { n.as_mut() };
+                            node.set_color(GcTriColor::Gray);
+                            if !node.is_gray_listed() {
+                                node.set_gray_listed(true);
+                                par.gray_list.push(n);
+                            }
                         }
                     }
                 }
@@ -146,29 +210,30 @@ impl GcHeap {
         // while holding a mutable borrow on the partition.
         let opaque = self.opaque();
         let node_dtypes: *const crate::gctype::GcTypeRegistry = self.node_dtypes;
+        let pid_idx = partition_id.0 as usize;
 
-        if !self.partitions[partition_id.0 as usize]
-            .gray_list
-            .is_empty()
-        {
+        if !self.partitions[pid_idx].gray_list.is_empty() {
+            let mut cross_buffer = std::mem::take(&mut self.trace_cross_buf);
+            cross_buffer.clear();
+            let gray_ptr: *mut Vec<NonNull<GcHead>> = &mut self.partitions[pid_idx].gray_list;
+            let cross_ptr: *mut Vec<(u16, NonNull<GcHead>)> = &mut cross_buffer;
             let mut gcx = GcTraceCtx {
-                traced_nodes: Vec::with_capacity(64),
+                traced_nodes: Vec::new(),
                 opaque,
+                direct_mark: Some(GcDirectMark {
+                    gray_list: gray_ptr,
+                    cross_buffer: cross_ptr,
+                    partition_id,
+                }),
                 _mark: std::marker::PhantomData,
                 #[cfg(all(debug_assertions, feature = "gc_generations"))]
                 dbg_freed: Some(std::ptr::from_ref(&self.dbg_minor_freed)),
                 #[cfg(all(debug_assertions, feature = "gc_generations"))]
                 dbg_owner: None,
             };
-
-            // Buffer for children that need to be pushed to a different
-            // partition's gray_list (avoids borrow-checker conflicts when
-            // indexing self.partitions at different indices).
-            let mut cross_buffer: Vec<(u16, NonNull<GcHead>)> = Vec::with_capacity(8);
             let mut cnt = 0;
 
-            while let Some(mut node_ptr) = self.partitions[partition_id.0 as usize].gray_list.pop()
-            {
+            while let Some(mut node_ptr) = self.partitions[pid_idx].gray_list.pop() {
                 #[cfg(all(debug_assertions, feature = "gc_generations"))]
                 {
                     gcx.dbg_owner = Some(node_ptr);
@@ -179,19 +244,11 @@ impl GcHeap {
 
                 if node.color() == GcTriColor::Gray {
                     if cnt >= max_steps {
-                        self.partitions[partition_id.0 as usize]
-                            .gray_list
-                            .push(node_ptr);
+                        self.partitions[pid_idx].gray_list.push(node_ptr);
+                        cross_buffer.clear();
+                        self.trace_cross_buf = std::mem::take(&mut cross_buffer);
                         return false;
                     }
-
-                    // SAFETY: node_dtypes is &'static, and we hold &mut self so the
-                    // registry is guaranteed to be alive.
-                    debug_assert!(
-                        gcx.traced_nodes.is_empty(),
-                        "trace context should be empty before tracing a new node"
-                    );
-                    gcx.traced_nodes.clear();
 
                     unsafe {
                         let dtype = node_ptr.as_ref().dtype() as usize;
@@ -199,41 +256,10 @@ impl GcHeap {
                         (info.trace_fn)(node_ptr, &mut gcx);
                     }
 
-                    while let Some(mut ch) = gcx.traced_nodes.pop() {
-                        #[cfg(all(debug_assertions, feature = "gc_generations"))]
-                        debug_assert!(
-                            !self.dbg_minor_freed.contains_key(&ch),
-                            "a live object still points at a node freed by the last minor: {:?} (freed dtype {:?}, parent {:?})",
-                            ch,
-                            self.dbg_minor_freed.get(&ch),
-                            node_ptr
-                        );
-
-                        let child = unsafe { ch.as_mut() };
-
-                        #[cfg(debug_assertions)]
-                        child.debug_assert_node_valid_simple();
-
-                        if matches!(child.color(), GcTriColor::White | GcTriColor::Gray) {
-                            child.set_color(GcTriColor::Gray);
-                            child.set_gray_listed(true);
-
-                            let child_pid = child.partition_id();
-                            if child_pid == partition_id {
-                                // Same partition: push directly
-                                self.partitions[partition_id.0 as usize].gray_list.push(ch);
-                            } else {
-                                // Cross-partition child: buffer and push after
-                                // the inner loop so we don't contend with the
-                                // while-let borrow on self.partitions[pid].
-                                cross_buffer.push((child_pid.0, ch));
-                            }
+                    if !cross_buffer.is_empty() {
+                        for (cpid, node) in cross_buffer.drain(..) {
+                            self.partitions[cpid as usize].gray_list.push(node);
                         }
-                    }
-
-                    // Flush cross-partition children to their own partitions
-                    for (cpid, node) in cross_buffer.drain(..) {
-                        self.partitions[cpid as usize].gray_list.push(node);
                     }
 
                     // Mark current node as black.
@@ -242,6 +268,9 @@ impl GcHeap {
                     cnt += 1;
                 }
             }
+
+            cross_buffer.clear();
+            self.trace_cross_buf = std::mem::take(&mut cross_buffer);
         }
 
         true
@@ -349,6 +378,7 @@ impl GcHeap {
         let mut gcx = GcTraceCtx {
             traced_nodes: Vec::with_capacity(8),
             opaque: self.opaque(),
+            direct_mark: None,
             _mark: std::marker::PhantomData,
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
             dbg_freed: None,
@@ -436,14 +466,16 @@ impl GcHeap {
         // they are traced directly instead of entering the gray list.
         let sources = std::mem::take(&mut self.remembered);
         let mut gcx = GcTraceCtx {
-            traced_nodes: Vec::with_capacity(8),
+            traced_nodes: std::mem::take(&mut self.trace_buf),
             opaque: self.opaque(),
+            direct_mark: None,
             _mark: std::marker::PhantomData,
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
             dbg_freed: Some(std::ptr::from_ref(&self.dbg_minor_freed)),
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
             dbg_owner: None,
         };
+        gcx.traced_nodes.clear();
         for src in sources.iter().copied() {
             gcx.traced_nodes.clear();
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
@@ -462,6 +494,8 @@ impl GcHeap {
                 }
             }
         }
+        gcx.traced_nodes.clear();
+        self.trace_buf = std::mem::take(&mut gcx.traced_nodes);
         // Keep the Vec (and its capacity) until the minor finishes.
         self.remembered = sources;
         true
@@ -676,57 +710,91 @@ impl GcHeap {
     ///
     /// Returns `None` if the partition is not in a post-mark state.
     pub fn sweep_unlink(&mut self, partition_id: GcPartitionId) -> Option<GcNodeLink> {
-        if (partition_id.0 as usize) >= self.partitions.len() {
+        let pid_idx = partition_id.0 as usize;
+        if pid_idx >= self.partitions.len() {
             return None;
         }
 
-        let par = &mut self.partitions[partition_id.0 as usize];
-        if !(par.is_marking() && par.gray_list.is_empty()) {
+        if !(self.partitions[pid_idx].is_marking() && self.partitions[pid_idx].gray_list.is_empty())
+        {
             return None;
         }
-        par.set_marking(false);
+        self.partitions[pid_idx].set_marking(false);
 
-        let link0 = std::mem::take(&mut par.nodes).into_inner()?;
+        let link0 = std::mem::take(&mut self.partitions[pid_idx].nodes).into_inner()?;
 
-        // Walk the chain, split white non-root nodes out, keep the rest.
+        // Walk the chain, split white non-root nodes out, keep the rest in
+        // place. Survivor links are only rewritten when a dead run was skipped,
+        // avoiding a next-pointer write per surviving node.
         let mut current = Some(link0);
         let mut white_head: Option<NonNull<GcHead>> = None;
         let mut white_tail: Option<NonNull<GcHead>> = None;
         let mut survivor_head: Option<NonNull<GcHead>> = None;
-        let mut survivor_tail: Option<NonNull<GcHead>> = None;
+        let mut prev_survivor: Option<NonNull<GcHead>> = None;
+        let mut need_survivor_relink = false;
 
         while let Some(mut this) = current {
-            unsafe {
-                let next = this.as_mut().next;
+            let (next, is_white_non_root, weak_id) = unsafe {
+                let hd = this.as_ref();
+                (
+                    hd.next,
+                    hd.color() == GcTriColor::White && !hd.is_root_or_local(),
+                    hd.weak_id,
+                )
+            };
 
-                let is_white_non_root =
-                    this.as_ref().color() == GcTriColor::White && !this.as_ref().is_root_or_local();
-
-                // Detach from old chain.
-                this.as_mut().next = None;
-
-                if is_white_non_root {
+            if is_white_non_root {
+                unsafe {
                     match white_tail {
                         Some(mut tail) => tail.as_mut().next = Some(this),
                         None => white_head = Some(this),
                     }
-                    white_tail = Some(this);
-                } else {
-                    match survivor_tail {
-                        Some(mut tail) => tail.as_mut().next = Some(this),
-                        None => survivor_head = Some(this),
-                    }
-                    survivor_tail = Some(this);
                 }
+                white_tail = Some(this);
+                // Weak slots are cleared here on the same white-list pass, before
+                // any payload drop/finalize can upgrade them.
+                if !weak_id.is_null() {
+                    self.clear_weak_slot(weak_id);
+                }
+                need_survivor_relink = true;
+            } else {
+                if prev_survivor.is_none() {
+                    survivor_head = Some(this);
+                } else if need_survivor_relink {
+                    unsafe {
+                        prev_survivor.unwrap().as_mut().next = Some(this);
+                    }
+                }
+                need_survivor_relink = false;
+                // Fold the next cycle's color reset into this pass. The
+                // generational path must leave old nodes Black for minors.
+                #[cfg(not(feature = "gc_generations"))]
+                unsafe {
+                    this.as_mut().set_color(GcTriColor::White);
+                }
+                prev_survivor = Some(this);
+            }
 
-                current = next;
+            current = next;
+        }
+
+        if let Some(mut tail) = prev_survivor
+            && need_survivor_relink
+        {
+            unsafe {
+                tail.as_mut().next = None;
+            }
+        }
+        if let Some(mut tail) = white_tail {
+            unsafe {
+                tail.as_mut().next = None;
             }
         }
 
         // Put survivors back — partition node chain is intact.
-        par.nodes = GcNodeLink::new(survivor_head);
+        self.partitions[pid_idx].nodes = GcNodeLink::new(survivor_head);
 
-        debug_assert!(par.gray_list.is_empty());
+        debug_assert!(self.partitions[pid_idx].gray_list.is_empty());
 
         #[cfg(debug_assertions)]
         for n in crate::node_link::NodeLinkIter::new(white_head) {
@@ -746,11 +814,7 @@ impl GcHeap {
             }
         }
 
-        let white = GcNodeLink::new(white_head);
-        // Weak slots go before any payload drop/finalize: those callbacks may
-        // upgrade a weak ref to another white node in this very list.
-        self.clear_weak_slots(&white);
-        Some(white)
+        Some(GcNodeLink::new(white_head))
     }
 
     /// Drop payloads of every node in the white list.
@@ -784,7 +848,7 @@ impl GcHeap {
     /// Returns the total bytes freed.
     pub fn sweep_dispose(&mut self, partition_id: GcPartitionId, white: GcNodeLink) -> usize {
         let registry = self.node_dtypes;
-        let mut freed_bytes = 0;
+        let mut freed_bytes = 0usize;
 
         #[cfg(feature = "gc_arena")]
         let mut holes: Vec<crate::arena::Hole> = Vec::new();
@@ -801,14 +865,13 @@ impl GcHeap {
                 unsafe {
                     current = this.as_mut().next;
 
-                    let drop_pass =
-                        registry.type_info_list[this.as_ref().dtype() as usize].drop_pass;
+                    let hd = this.as_ref();
+                    let dtype = hd.dtype() as usize;
+                    let info = &registry.type_info_list[dtype];
 
-                    if drop_pass == pass {
-                        // Correct pass — dispose this node.
+                    if info.drop_pass == pass {
                         #[cfg(debug_assertions)]
                         {
-                            let hd = this.as_ref();
                             debug_assert_eq!(
                                 hd.color(),
                                 GcTriColor::White,
@@ -822,24 +885,39 @@ impl GcHeap {
                             );
                         }
 
-                        #[cfg(feature = "gc_arena")]
-                        let arena_info = {
-                            let hd = this.as_ref();
-                            let is_arena = hd.contains_flag(GcNodeFlag::ARENA_ALLOC);
-                            let dtype = hd.dtype() as usize;
-                            let info = &registry.type_info_list[dtype];
-                            (is_arena, info.layout().size())
-                        };
+                        // sweep_unlink pre-clears weak slots; keep the idempotent
+                        // check for direct callers of sweep_dispose.
+                        if !hd.weak_id.is_null() {
+                            self.clear_weak_slot(hd.weak_id);
+                        }
 
-                        freed_bytes += self.dispose_no_drop(this);
+                        let gross_size = info.layout_size;
+                        freed_bytes += gross_size;
 
                         #[cfg(feature = "gc_arena")]
-                        if arena_info.0 {
+                        let is_arena = hd.contains_flag(GcNodeFlag::ARENA_ALLOC);
+                        #[cfg(not(feature = "gc_arena"))]
+                        let is_arena = false;
+
+                        #[cfg(debug_assertions)]
+                        {
+                            (*this.as_ptr()).attrs = 0xDEAD_BEEF;
+                            (*this.as_ptr()).next = None;
+                            if is_arena {
+                                self.dbg_living_nodes.remove(&this.cast());
+                            }
+                        }
+
+                        if is_arena {
+                            #[cfg(feature = "gc_arena")]
                             self.partitions[partition_id.0 as usize]
                                 .arena
                                 .as_ref()
                                 .unwrap()
-                                .collect_hole(&mut holes, this.cast::<u8>(), arena_info.1);
+                                .collect_hole(&mut holes, this.cast::<u8>(), gross_size);
+                        } else {
+                            let layout = info.layout();
+                            self.mem_dealloc(this.cast::<u8>(), layout);
                         }
                     } else {
                         // Wrong pass — keep for next iteration.
@@ -858,6 +936,10 @@ impl GcHeap {
                 break;
             }
         }
+
+        // Update memory accounting once for the whole white list instead of
+        // per node (all white nodes belong to `partition_id`).
+        self.release_mem_use(partition_id, freed_bytes);
 
         #[cfg(feature = "gc_arena")]
         if let Some(ref arena) = self.partitions[partition_id.0 as usize].arena {

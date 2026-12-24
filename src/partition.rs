@@ -33,6 +33,12 @@ pub struct GcPartition {
 
     /// gray nodes to be traced in this partition
     pub(crate) gray_list: Vec<NonNull<GcHead>>,
+    /// All ROOT-flagged nodes in this partition (populated on first mark and
+    /// kept up to date by root allocation/set_root_node). Lets a non-generational
+    /// mark_prepare seed roots without rescanning the whole node chain.
+    pub(crate) roots: Vec<NonNull<GcHead>>,
+    /// Whether `roots` has been populated by the first full scan.
+    pub(crate) roots_synced: bool,
     /// Is in a marking cycle
     marking: bool,
 
@@ -76,6 +82,8 @@ impl GcPartition {
             young: GcNodeLink::default(),
 
             gray_list: Vec::new(),
+            roots: Vec::new(),
+            roots_synced: false,
             marking: false,
 
             arena,
@@ -95,6 +103,8 @@ impl GcPartition {
             young: GcNodeLink::default(),
 
             gray_list: Vec::new(),
+            roots: Vec::new(),
+            roots_synced: false,
             marking: false,
         }
     }
@@ -370,6 +380,8 @@ impl GcHeap {
             self.partitions[partition_id.0 as usize].young = GcNodeLink::default();
         }
         self.partitions[partition_id.0 as usize].gray_list.clear();
+        self.partitions[partition_id.0 as usize].roots.clear();
+        self.partitions[partition_id.0 as usize].roots_synced = false;
         self.partitions[partition_id.0 as usize].marking = false;
 
         log::trace!("[dealloc_partition] freed {freed_bytes} bytes");

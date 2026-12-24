@@ -3,7 +3,10 @@
 
 use std::{collections::VecDeque, marker::PhantomData, ptr::NonNull};
 
-use crate::{GcHeap, GcNode, GcPartitionId, GcRef, node::GcHead};
+use crate::{
+    GcHeap, GcNode, GcPartitionId, GcRef,
+    node::{GcHead, GcTriColor},
+};
 
 /// Gc trace function trait
 pub trait GcTraceFn: Fn(&mut GcTraceCtx) {}
@@ -62,9 +65,19 @@ macro_rules! unsafe_empty_gc_trace {
     };
 }
 
+/// Direct marking sink: while marking, children can be colored and pushed
+/// straight onto the gray list instead of passing through `traced_nodes`.
+#[derive(Clone, Copy)]
+pub(crate) struct GcDirectMark {
+    pub(crate) gray_list: *mut Vec<NonNull<GcHead>>,
+    pub(crate) cross_buffer: *mut Vec<(u16, NonNull<GcHead>)>,
+    pub(crate) partition_id: GcPartitionId,
+}
+
 pub struct GcTraceCtx<'a> {
     pub(crate) traced_nodes: Vec<NonNull<GcHead>>,
     pub(crate) opaque: *mut u8,
+    pub(crate) direct_mark: Option<GcDirectMark>,
     pub(crate) _mark: PhantomData<&'a ()>,
 
     /// Debug validator (`gc_generations`): nodes freed by the last minor.
@@ -86,7 +99,7 @@ impl<'a> GcTraceCtx<'a> {
     /// Submit a node to the collected list, regardless its color. Duplicates
     /// are allowed; no `Vec::contains` check, which made wide containers very
     /// slow (cost grew with the square of their width).
-    pub fn add_node(&mut self, node: NonNull<GcHead>) {
+    pub fn add_node(&mut self, mut node: NonNull<GcHead>) {
         #[cfg(all(debug_assertions, feature = "gc_generations"))]
         if let Some(freed) = self.dbg_freed {
             // Before any dereference: a freed address may already be poisoned.
@@ -106,6 +119,23 @@ impl<'a> GcTraceCtx<'a> {
             node.as_ref().debug_assert_node_valid_simple();
         }
 
+        if let Some(d) = self.direct_mark {
+            let child = unsafe { node.as_mut() };
+            if child.color() == GcTriColor::White {
+                child.set_color(GcTriColor::Gray);
+                if !child.is_gray_listed() {
+                    child.set_gray_listed(true);
+                    let pid = child.partition_id();
+                    if pid == d.partition_id {
+                        unsafe { (*d.gray_list).push(node) };
+                    } else {
+                        unsafe { (*d.cross_buffer).push((pid.0, node)) };
+                    }
+                }
+            }
+            return;
+        }
+
         self.traced_nodes.push(node);
     }
 
@@ -123,15 +153,38 @@ impl<'a> GcTraceCtx<'a> {
 
 impl GcHeap {
     pub fn create_trace_ctx(&self, cap: usize) -> GcTraceCtx<'_> {
+        self.create_trace_ctx_with_nodes(Vec::with_capacity(cap))
+    }
+
+    /// Create a trace context that reuses a previously allocated node buffer.
+    /// The buffer is cleared by the caller before use if needed.
+    pub fn create_trace_ctx_with_nodes(
+        &self,
+        traced_nodes: Vec<NonNull<GcHead>>,
+    ) -> GcTraceCtx<'_> {
         GcTraceCtx {
-            traced_nodes: Vec::with_capacity(cap),
+            traced_nodes,
             opaque: self.opaque(),
+            direct_mark: None,
             _mark: PhantomData,
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
             dbg_freed: Some(&self.dbg_minor_freed),
             #[cfg(all(debug_assertions, feature = "gc_generations"))]
             dbg_owner: None,
         }
+    }
+
+    /// Take the heap's reusable trace scratch buffer for a trace pass.
+    #[inline]
+    pub fn take_trace_buffer(&mut self) -> Vec<NonNull<GcHead>> {
+        std::mem::take(&mut self.trace_buf)
+    }
+
+    /// Return a trace buffer so the next pass reuses its allocation.
+    #[inline]
+    pub fn recycle_trace_buffer(&mut self, mut buf: Vec<NonNull<GcHead>>) {
+        buf.clear();
+        self.trace_buf = buf;
     }
 
     /// Trace direct children of a node into the given trace context

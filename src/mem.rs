@@ -230,6 +230,9 @@ impl GcHeap {
         self.attach_node(partition_id, head_ptr);
 
         let par = self.partition_mut(partition_id).unwrap();
+        if par.roots_synced {
+            par.roots.push(head_ptr);
+        }
         if par.is_marking() {
             par.add_gray_node(head_ptr);
         }
@@ -265,27 +268,7 @@ impl GcHeap {
             }
         }
 
-        self.dispose_mem_only(node, partition_id, layout, gross_size)
-    }
-
-    /// Free node memory without calling drop_fn. Used in two-phase sweep
-    /// where the caller already dropped payloads via `sweep_unlink`.
-    pub(crate) fn dispose_no_drop(&mut self, node: NonNull<GcHead>) -> usize {
-        let hd = unsafe { node.as_ref() };
-
-        let partition_id = hd.partition_id();
-
-        // Slots of the white list are already cleared at unlink time; this
-        // only catches nodes disposed without a preceding unlink, and stays
-        // version-checked for the same reason.
-        self.clear_weak_slot(hd.weak_id);
-
-        let dtype = hd.dtype() as usize;
-        let info = &self.node_dtypes.type_info_list[dtype];
-        let layout = info.layout();
-        let gross_size = layout.size();
-
-        self.dispose_mem_only(node, partition_id, layout, gross_size)
+        self.dispose_mem_only(node, partition_id, layout, gross_size, true)
     }
 
     fn dispose_mem_only(
@@ -294,6 +277,7 @@ impl GcHeap {
         partition_id: GcPartitionId,
         layout: core::alloc::Layout,
         gross_size: usize,
+        account: bool,
     ) -> usize {
         #[cfg(feature = "gc_arena")]
         {
@@ -305,7 +289,9 @@ impl GcHeap {
                     (*node.as_ptr()).next = None;
                     self.dbg_living_nodes.remove(&node.cast());
                 }
-                self.update_mem_use(partition_id, -(gross_size as i32));
+                if account {
+                    self.update_mem_use(partition_id, -(gross_size as i32));
+                }
                 return gross_size;
             }
         }
@@ -317,7 +303,9 @@ impl GcHeap {
         }
 
         self.mem_dealloc(node.cast::<u8>(), layout);
-        self.update_mem_use(partition_id, -(gross_size as i32));
+        if account {
+            self.update_mem_use(partition_id, -(gross_size as i32));
+        }
         gross_size
     }
 

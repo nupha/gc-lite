@@ -50,6 +50,12 @@ pub struct GcHeap {
     /// Indices of slots whose node was cleared and may be handed out again.
     /// Kept as a stack so `downgrade` is O(1) instead of scanning `weak_slots`.
     pub(super) weak_free: RefCell<Vec<u32>>,
+    /// Reusable scratch buffer for GC tracing. Holds only transient node
+    /// pointers between trace calls (never GC edges/roots).
+    pub(super) trace_buf: Vec<NonNull<GcHead>>,
+    /// Reusable cross-partition gray-push buffer (`mark_grays`).
+    pub(super) trace_cross_buf: Vec<(u16, NonNull<GcHead>)>,
+
     /// gc scope stack list
     pub(crate) scope_stacks: Vec<ScopeStack>, // DON'T use SmallVec here
 
@@ -162,6 +168,8 @@ impl GcHeap {
             weak_free: RefCell::new(Vec::new()),
             opaque: std::ptr::null_mut(),
             node_dtypes: registry,
+            trace_buf: Vec::new(),
+            trace_cross_buf: Vec::new(),
             scope_stacks: vec![ScopeStack::new(None)],
             #[cfg(feature = "gc_generations")]
             remembered: Vec::new(),
@@ -274,6 +282,9 @@ impl GcHeap {
             n.insert_flag(GcNodeFlag::ROOT);
             let pid = n.partition_id();
             let par = &mut self.partitions[pid.0 as usize];
+            if par.roots_synced {
+                par.roots.push(node);
+            }
             if par.is_marking() {
                 par.add_gray_node(node);
             }
@@ -331,6 +342,29 @@ impl GcHeap {
     /// 1. can't protect, returns false
     pub fn protect_nodes(&mut self, scope_stack_id: GcScopeStackId, nodes: &[NonNull<GcHead>]) {
         self.protect_nodes_iter(scope_stack_id, nodes.iter().copied());
+    }
+
+    /// Subtract memory from a partition in one batch (sweep path).
+    pub(crate) fn release_mem_use(&mut self, id: GcPartitionId, amount: usize) -> usize {
+        if amount == 0 {
+            return self.partitions[id.0 as usize].memory_used;
+        }
+        let par = &mut self.partitions[id.0 as usize];
+        debug_assert!(
+            par.memory_used >= amount,
+            "release_mem_use: partition memory underflow ({} < {})",
+            par.memory_used,
+            amount,
+        );
+        debug_assert!(
+            self.total_memory_used >= amount,
+            "release_mem_use: global memory underflow ({} < {})",
+            self.total_memory_used,
+            amount,
+        );
+        par.memory_used -= amount;
+        self.total_memory_used -= amount;
+        par.memory_used
     }
 
     /// Update memory usage with rollup to parent partitions
