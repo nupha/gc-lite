@@ -68,7 +68,7 @@ impl GcArena {
         }
 
         // 2. Bump full → try free-list (slow path: linked-list walk)
-        if let Some(ptr) = self.alloc_from_free_list(needed) {
+        if let Some(ptr) = self.alloc_from_free_list(layout, needed) {
             self.live_count.set(self.live_count.get() + 1);
             return Some(ptr);
         }
@@ -77,21 +77,43 @@ impl GcArena {
         None
     }
 
-    /// First-fit free-list search.
-    fn alloc_from_free_list(&self, needed: usize) -> Option<NonNull<u8>> {
+    /// First-fit free-list search with hole splitting and alignment handling.
+    ///
+    /// A merged hole can be much larger than the next request; carve exactly
+    /// `needed` bytes (aligned up for `layout.align()`) from the hole start and
+    /// keep the remainder on the free list. Without this split, one large hole
+    /// was consumed whole by a single small allocation and the arena fell back
+    /// to system malloc until the next sweep.
+    fn alloc_from_free_list(&self, layout: Layout, needed: usize) -> Option<NonNull<u8>> {
+        let align = layout.align();
         let mut prev: Option<NonNull<u8>> = None;
         let mut curr = self.free_head.get();
         while let Some(entry) = curr {
             let size = unsafe { read_free_size(entry) };
-            if size >= needed {
-                // Hit: remove from the list
+            let addr = entry.as_ptr() as usize;
+            let aligned_addr = (addr + align - 1) & !(align - 1);
+            let prefix = aligned_addr - addr;
+            if prefix + needed <= size {
                 let next = unsafe { read_free_next(entry) };
-                if let Some(p) = prev {
-                    unsafe { write_free_next(p, next) };
+                let rem_addr = aligned_addr + needed;
+                let rem_size = (addr + size) - rem_addr;
+                let new_head = if rem_size >= MIN_ALLOC_SIZE {
+                    unsafe {
+                        let rem = NonNull::new_unchecked(rem_addr as *mut u8);
+                        write_free_size(rem, rem_size);
+                        write_free_next(rem, next);
+                        Some(rem)
+                    }
                 } else {
-                    self.free_head.set(next);
+                    next
+                };
+                unsafe {
+                    match prev {
+                        Some(p) => write_free_next(p, new_head),
+                        None => self.free_head.set(new_head),
+                    }
                 }
-                return Some(entry);
+                return NonNull::new(aligned_addr as *mut u8);
             }
             prev = curr;
             curr = unsafe { read_free_next(entry) };
@@ -121,8 +143,24 @@ impl GcArena {
             return;
         }
 
-        // Record the hole for batch processing in finish_sweep
+        // Record the hole for batch processing in finish_sweep. Sweep order
+        // usually walks a contiguous run newest-to-oldest (or oldest-to-
+        // newest), so fold adjacent holes into the last entry immediately:
+        // one coalesced hole avoids per-node pushes, sort and merge later.
         let offset = node.as_ptr() as usize - self.base.as_ptr() as usize;
+        if let Some(last) = holes.last_mut() {
+            if last.offset == offset + actual_size {
+                last.offset = offset;
+                last.size += actual_size;
+                self.live_count.set(self.live_count.get().saturating_sub(1));
+                return;
+            }
+            if last.offset + last.size == offset {
+                last.size += actual_size;
+                self.live_count.set(self.live_count.get().saturating_sub(1));
+                return;
+            }
+        }
         holes.push(Hole {
             offset,
             size: actual_size,
@@ -140,9 +178,18 @@ impl GcArena {
             return;
         }
 
-        // 1. Sort by address (sweep order ≠ address order because
-        //    free-list reuse breaks the correspondence, so sort is mandatory).
-        holes.sort_by_key(|h| h.offset);
+        // 1. Sort by address. Sweep order is usually descending allocation
+        //    order, which a cheap reverse turns into ascending; otherwise use
+        //    an unstable sort (offsets are unique).
+        let ascending = holes.windows(2).all(|w| w[0].offset <= w[1].offset);
+        if !ascending {
+            let descending = holes.windows(2).all(|w| w[0].offset >= w[1].offset);
+            if descending {
+                holes.reverse();
+            } else {
+                holes.sort_unstable_by_key(|h| h.offset);
+            }
+        }
 
         // 2. In-place adjacent merge via two-pointer compaction.
         //    Avoids a second Vec allocation compared to the previous approach.
@@ -315,6 +362,32 @@ mod tests {
     }
 
     #[test]
+    fn test_free_list_splits_merged_hole_across_allocations() {
+        let arena = GcArena::new(256).unwrap();
+        let _p1 = alloc_one(&arena).unwrap();
+        let p2 = alloc_one(&arena).unwrap();
+        let p3 = alloc_one(&arena).unwrap();
+        let _p4 = alloc_one(&arena).unwrap();
+
+        let mut holes = Vec::new();
+        arena.collect_hole(&mut holes, p2, 8);
+        arena.collect_hole(&mut holes, p3, 8);
+        arena.finish_sweep(&mut holes);
+        exhaust_bump(&arena);
+
+        // Two 16-byte allocations should both come from the merged 32-byte
+        // hole; the first must leave the remainder on the free list.
+        let a = arena
+            .alloc(Layout::from_size_align(16, 8).unwrap())
+            .unwrap();
+        let b = arena
+            .alloc(Layout::from_size_align(16, 8).unwrap())
+            .unwrap();
+        assert_eq!(a, p2);
+        assert_eq!(b, p3);
+    }
+
+    #[test]
     fn test_free_list_two_adjacent_holes_merge() {
         let arena = GcArena::new(256).unwrap();
         let _p1 = alloc_one(&arena).unwrap();
@@ -326,7 +399,8 @@ mod tests {
         let mut holes = Vec::new();
         arena.collect_hole(&mut holes, p2, 8);
         arena.collect_hole(&mut holes, p3, 8);
-        assert_eq!(holes.len(), 2);
+        // Adjacent holes coalesce immediately during collection.
+        assert_eq!(holes.len(), 1);
 
         arena.finish_sweep(&mut holes);
 
