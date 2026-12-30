@@ -1,0 +1,29 @@
+# #546 P1-3: nightly short-batch fuzzing of the gc-lite core (gc_graph).
+#
+# The script drives the same libFuzzer engine cargo-fuzz does, via
+# `cargo build` + the libfuzzer-sys binary, so the leg does not depend on a
+# cargo-fuzz install. ASan is enabled with the -asan-globals=0 flag.
+name: nightly-fuzz
+
+on:
+  schedule:
+    - cron: "17 18 * * *" # 02:17 Asia/Shanghai
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    name: fuzz (ubuntu x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: nightly fuzz (10 min, ASan)
+        env:
+          FUZZ_ASAN: "1"
+        run: ./scripts/fuzz-nightly.sh 600
+      - name: upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-lite-fuzz-artifacts
+          path: fuzz/artifacts/

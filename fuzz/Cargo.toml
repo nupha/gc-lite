@@ -1,0 +1,26 @@
+[package]
+name = "gc-lite-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gc-lite = { path = "..", features = ["gc_arena", "gc_generations"] }
+
+# Pass-through features so `#[cfg(feature = ...)]` in the harness matches the
+# gc-lite build (feature cfgs are evaluated per-package).
+[features]
+gc_arena = ["gc-lite/gc_arena"]
+gc_generations = ["gc-lite/gc_generations"]
+default = ["gc_arena", "gc_generations"]
+
+[[bin]]
+name = "gc_graph"
+path = "fuzz_targets/gc_graph.rs"
+test = false
+doc = false
+bench = false
