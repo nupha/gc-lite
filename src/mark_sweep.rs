@@ -721,6 +721,15 @@ impl GcHeap {
         }
         self.partitions[pid_idx].set_marking(false);
 
+        // `gc_generations`: nodes allocated while this mark cycle was in
+        // flight are still in the young chain. Merge them into the old chain
+        // before sweeping — otherwise the major sweep would walk only the old
+        // chain, leaving white young garbage alive (with edges into nodes the
+        // sweep just freed) and breaking the post-major invariant that every
+        // live node is old.
+        #[cfg(feature = "gc_generations")]
+        self.merge_young();
+
         let link0 = std::mem::take(&mut self.partitions[pid_idx].nodes).into_inner()?;
 
         // Walk the chain, split white non-root nodes out, keep the rest in

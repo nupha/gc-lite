@@ -25,6 +25,12 @@ impl GcHeap {
                         "node {ptr:?} already exists"
                     );
                     self.dbg_living_nodes.insert(n);
+                    // A fresh node may reuse an address freed by the last minor;
+                    // it is live now, not "freed by the last minor". Without this
+                    // the generational validator false-positives on the reused
+                    // address the next time any owner traces it.
+                    #[cfg(feature = "gc_generations")]
+                    self.dbg_minor_freed.remove(&n);
                 }
 
                 Some(NonNull::new_unchecked(ptr))
@@ -135,6 +141,10 @@ impl GcHeap {
                         "node {head:?} already exists"
                     );
                     self.dbg_living_nodes.insert(n);
+                    // Same as the system-malloc path: an address reused by a
+                    // fresh node is no longer "freed by the last minor".
+                    #[cfg(feature = "gc_generations")]
+                    self.dbg_minor_freed.remove(&n);
                 }
 
                 return Ok((head, gross_size));
